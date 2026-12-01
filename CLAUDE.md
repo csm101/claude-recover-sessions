@@ -56,6 +56,18 @@ Everything lives in one file, in pipeline order:
 3. **Dedup / filtering** — drops sessions already open in another tab (matched by scanning
    `Win32_Process` command lines for GUIDs, `Get-AlreadyOpenSessionId`), the currently-running
    session (`$env:CLAUDE_CODE_SESSION_ID`), and sessions whose working directory no longer exists.
+   `Get-LiveSession` asks Claude Code for its running sessions (`claude agents --json`, with the
+   inherited Claude env cleared around the call): `interactive` ones count as open, and so do
+   `background` ones with a `claude attach <id|name>` process on them (found in the `claude.exe`
+   command lines — the JSON does not say whether a console is attached). A background session
+   with no console stays, with `InBackground` set. `Get-ForkSuccessor` runs over every session
+   found, open ones included, before any of this: a transcript whose `LastPromptId` reappears
+   in another session's `PromptIds` (both collected by `Get-WorkedSession` over the whole
+   transcript) that goes past it is one a fork left behind — moving a session into the
+   background continues it under a new id (`--fork-session`), in a transcript that starts by
+   copying the old one's messages with their uuids — and is dropped. When the two end on the
+   same prompt, the running copy wins, then the one created later; the tie-break is one-way so
+   two copies never supersede each other.
 
 4. **Picking** (`Invoke-SessionPicker`, `Show-Conversation`) — an interactive console UI
    (arrow keys, space, `v` to read the full conversation, `a` to toggle all) is the default
@@ -82,7 +94,9 @@ Everything lives in one file, in pipeline order:
 
 6. **Launch** (`Open-Session`) — shells out to `wt.exe new-tab` per session (falling back to
    `Start-Process` per window if Windows Terminal isn't installed), running
-   `claude --resume <id>` plus any forwarded `-ClaudeArgs`.
+   `claude --resume <id>` plus any forwarded `-ClaudeArgs` — or, for a session with
+   `InBackground`, `claude attach <id>` with no forwarded flags: `--resume` does not reach a
+   session the daemon is running, and the flags configure a session being started.
 
 ### Two environment-handling subtleties worth knowing before touching this code
 

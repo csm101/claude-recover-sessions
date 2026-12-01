@@ -54,6 +54,13 @@ command or skill given arguments, counts as a prompt, and it is what the list sh
 the session. Built-in housekeeping such as `/plugin enable …` or `/model …` does not count: it
 configures Claude Code rather than asking for work.
 
+A session Claude Code keeps running in the background (`claude --bg`, or one moved there) is not
+lost when its terminal closes: it keeps running, and `claude --resume` cannot reopen it. It shows
+up in the list marked `background, reattach`, and opens with `claude attach`. Moving a session
+into the background forks it: the conversation goes on under a new id, and the old transcript,
+which still holds the earlier prompts under the same title, is not offered — reopening it would
+bring back the conversation as it was before the fork.
+
 A prompt passed to `claude -p`, or sent through the Agent SDK, is not a human turn either: a
 program sent it. Scripted runs therefore never show up, and neither does the warning about a
 missing working directory that they used to trigger once their scratch folder was deleted. A
@@ -258,8 +265,14 @@ once, each free to run commands and edit files before you have looked at any of 
 3. Resolve each session's working directory. `claude --resume <id>` resolves the id relative to
    the current directory, and a session continued elsewhere records more than one cwd, so the
    right one is the cwd whose encoded form matches the project directory holding the transcript.
-4. Drop sessions already open, the session the script was launched from, and any whose working
-   directory is gone.
+4. Drop sessions already open, the session the script was launched from, any whose working
+   directory is gone, and any transcript a fork has left behind. Open means in a terminal tab, or
+   reported by `claude agents --json` as interactive, or running in the background with a
+   `claude attach` console on it. A background session with no console is kept, and reattached
+   with `claude attach` instead of `claude --resume`, which does not reach it. A transcript has
+   been left behind by a fork when its last typed prompt reappears, with the same uuid, in
+   another transcript that goes past it: moving a session into the background continues it under
+   a new id, in a transcript that starts with a copy of the old one.
 5. Show the picker newest-first, with closed sessions unticked. Once you've chosen, the sessions actually open in the order set
    by `-Order` (`oldest` by default), so the most recent still lands as the active tab.
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- A session Claude Code still runs in the background is reattached with `claude attach <id>`
+  instead of being reopened with `claude --resume <id>`, which does not reach it and only says
+  that it runs in the background. Closing the terminal of a background session, or every
+  terminal, leaves the session running, so this is the usual state after closing everything to
+  restart. The script asks Claude Code for its running sessions (`claude agents --json`): the
+  background ones are listed with a `background, reattach` badge, the interactive ones and the
+  background ones with a `claude attach` console open count as already open. The forwarded
+  `claude` flags are not passed to `claude attach`. Without the command, as before.
+- A transcript left behind by a fork is no longer offered. Moving a session into the background
+  continues it under a new id (`--fork-session`), in a new transcript that starts by repeating the
+  old one's messages with their original uuids. The old transcript still held those prompts,
+  so it was offered too, with the same title, and reopening it brought back the conversation as
+  it stood before the fork. A transcript whose last typed prompt reappears in another one that
+  goes past it is now left out, on a `Left behind by a fork` line; when nothing was typed after the
+  fork, the copy Claude Code still runs wins, failing that the one created later. A branch worked
+  on after the fork has prompts of its own and is still offered.
+
 - The grouping and order confirmed on the arrangement screen are remembered in
   `recover-sessions-options.json` (next to the transcripts) and become the starting point of the
   next run, `-DryRun` and `-NoPrompt` included, instead of `single`/`oldest`. `-Grouping` and

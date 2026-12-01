@@ -19,6 +19,13 @@
     install.ps1) counts as concluded: the picker shows it unticked and marked "closed", and -All
     leaves it out. Typing a new prompt in it afterwards makes it recoverable again.
 
+    A session Claude Code still runs in the background survives the terminals being closed, and
+    `claude --resume` does not bring it back. The script asks Claude Code for its running sessions
+    (`claude agents --json`) and reattaches those with `claude attach`, marked "background" in
+    the list. Moving a session into the background forks it under a new id; the transcript the fork
+    left behind still holds the earlier prompts, and is not offered: reopening it would bring back
+    the conversation as it was before the fork.
+
 .PARAMETER Days
     How far back to look, in calendar days. 1 means "since yesterday at midnight", so it covers
     both yesterday and today — the usual shape of an overnight crash. 0 limits the search to
@@ -151,6 +158,8 @@ function Show-Usage {
         "  $me 7 --model opus                       last week, each session on a chosen model",
         '',
         'Sessions already open in another tab are skipped, so running it twice is safe.',
+        'A session still running in the background is reattached with claude attach, not resumed.',
+        'A transcript a fork has left behind is not offered: the conversation goes on in the fork.',
         'Sessions ended with /done (see install.ps1) start unticked, marked closed; -All skips them.',
         'The grouping and order you confirm are remembered as the defaults for the next run.',
         ''
@@ -282,6 +291,11 @@ function Get-WorkedSession([System.IO.FileInfo]$Jsonl) {
     # session is closed is whether /done came after the last thing typed, whenever that was.
     $lastPrompt = [datetime]::MinValue
     $closedAt = $null
+    # Also over the whole transcript: the uuids of the prompts typed in it, and the latest one.
+    # A fork repeats the prompts of the transcript it came from under their original uuids, which
+    # is how Get-ForkSuccessor recognises the transcript a fork has left behind.
+    $promptIds = [System.Collections.Generic.HashSet[string]]::new()
+    $lastPromptId = $null
 
     # Transcripts reach hundreds of megabytes, so lines are streamed and only the ones that can
     # possibly be user turns are handed to the JSON parser.
@@ -320,7 +334,11 @@ function Get-WorkedSession([System.IO.FileInfo]$Jsonl) {
         }
         $text = Get-TypedText $text
         if (-not $text) { continue }
-        if ($when -gt $lastPrompt) { $lastPrompt = $when }
+        if ($entry.uuid) { $promptIds.Add($entry.uuid) | Out-Null }
+        if ($when -gt $lastPrompt) {
+            $lastPrompt = $when
+            $lastPromptId = $entry.uuid
+        }
 
         if ($when -lt $From -or $when -gt $To) { continue }
 
@@ -339,7 +357,46 @@ function Get-WorkedSession([System.IO.FileInfo]$Jsonl) {
         LastSeen  = ($times | Measure-Object -Maximum).Maximum
         Sample    = $firstPrompt
         Closed    = [bool]$closedAt -and $closedAt -gt $lastPrompt
+        LastPrompt   = $lastPrompt
+        LastPromptId = $lastPromptId
+        PromptIds    = $promptIds
+        Created      = $Jsonl.CreationTime
+        # Set later, from the sessions Claude Code reports as running (Get-LiveSession).
+        InBackground = $false
     }
+}
+
+# Claude Code can fork a session: moving it into its background daemon, for one, continues the
+# conversation under a new id (`--fork-session`), in a new transcript that starts by repeating the
+# old one's messages with their original uuids. The old transcript keeps those prompts, so it
+# looks worked on, carries the same title, and would be offered as a session of its own — while
+# reopening it brings back the conversation as it stood before the fork, without anything done
+# since. A transcript is superseded when its last typed prompt reappears in another one that
+# goes past it with prompts of its own. When nothing has been typed since the fork, the two end
+# on the same prompt: the copy Claude Code still runs wins, and failing that the transcript
+# created later, which is the fork. A branch worked on after the fork has prompts of its own,
+# and is never superseded. Returns, for each superseded session id, the id that took over.
+function Get-ForkSuccessor([object[]]$Sessions, [System.Collections.Generic.HashSet[string]]$RunningIds) {
+    $successor = @{}
+    foreach ($older in $Sessions) {
+        if (-not $older.LastPromptId) { continue }
+        foreach ($newer in $Sessions) {
+            if ($newer.Id -eq $older.Id) { continue }
+            if (-not $newer.PromptIds.Contains($older.LastPromptId)) { continue }
+            if ($newer.LastPromptId -ne $older.LastPromptId) {
+                $goesPast = $newer.LastPrompt -gt $older.LastPrompt
+            } else {
+                # Decided one way only, so two copies never supersede each other.
+                $newerRuns = $RunningIds.Contains($newer.Id)
+                $olderRuns = $RunningIds.Contains($older.Id)
+                $goesPast = if ($newerRuns -ne $olderRuns) { $newerRuns } else { $newer.Created -gt $older.Created }
+            }
+            if (-not $goesPast) { continue }
+            $successor[$older.Id] = $newer.Id
+            break
+        }
+    }
+    return $successor
 }
 
 # When this script runs as a child of Claude Code, the environment carries variables that the
@@ -383,6 +440,56 @@ function Get-AlreadyOpenSessionId {
         }
     }
     return $ids
+}
+
+# Claude Code lists the sessions it is running with `claude agents --json`: one entry each, of
+# kind 'interactive' (open in a terminal) or 'background' (kept by its daemon). A background
+# session outlives the console it was shown in: closing that console, or every terminal, leaves
+# it running, and `claude --resume <id>` then does not bring it back — it only says the session
+# runs in the background. It has to be reattached, with `claude attach <id>`. The list does not
+# say whether a console is attached, so that comes from the command lines of the
+# `claude attach <id|name>` processes. With a Claude Code that lacks the command the sets come
+# back empty, and Get-AlreadyOpenSessionId is all there is, as before.
+function Get-LiveSession {
+    $live = [pscustomobject]@{
+        Interactive = [System.Collections.Generic.HashSet[string]]::new()
+        Background  = [System.Collections.Generic.HashSet[string]]::new()
+        Attached    = [System.Collections.Generic.HashSet[string]]::new()
+    }
+    $agents = $null
+    $saved = Clear-InheritedClaudeEnv
+    try {
+        $output = & claude agents --json 2>$null
+        if ($LASTEXITCODE -eq 0 -and $output) { $agents = ($output -join "`n") | ConvertFrom-Json }
+    } catch {
+        Write-Warning "Could not list the running sessions with 'claude agents --json': $($_.Exception.Message)"
+    } finally {
+        Restore-InheritedClaudeEnv $saved
+    }
+    if (-not $agents) { return $live }
+
+    $names = @{}
+    foreach ($agent in @($agents)) {
+        if (-not $agent.sessionId) { continue }
+        if ($agent.kind -eq 'background') {
+            $live.Background.Add($agent.sessionId) | Out-Null
+        } else {
+            $live.Interactive.Add($agent.sessionId) | Out-Null
+        }
+        $names[$agent.sessionId] = [string]$agent.name
+    }
+
+    # `claude attach` takes an id, the start of one, or part of the session name.
+    foreach ($p in Get-CimInstance Win32_Process -Filter "Name='claude.exe'") {
+        if (-not $p.CommandLine -or $p.CommandLine -notmatch '\sattach\s+(?:"([^"]+)"|(\S+))') { continue }
+        $target = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        foreach ($id in $live.Background) {
+            $byId = $id.StartsWith($target, [StringComparison]::OrdinalIgnoreCase)
+            $byName = $names[$id] -and $names[$id].IndexOf($target, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            if ($byId -or $byName) { $live.Attached.Add($id) | Out-Null }
+        }
+    }
+    return $live
 }
 
 # Ids read as strings, never resolved against anything here — a session gone from disk is
@@ -529,8 +636,9 @@ function End-Frame {
     $script:FrameBuffer = $null
 }
 
-function Get-ClosedBadge($Session) {
+function Get-SessionBadge($Session) {
     if ($Session.Closed) { return 'closed  ' }
+    if ($Session.InBackground) { return 'background, reattach  ' }
     return ''
 }
 
@@ -538,7 +646,7 @@ function Format-SessionLine($Session) {
     $line = '{0}  {1}  {2,3} prompts  {3}' -f $Session.Id.Substring(0, 8),
                                               $Session.LastSeen.ToString('MM-dd HH:mm'),
                                               $Session.Prompts,
-                                              ((Get-ClosedBadge $Session) + $Session.Cwd)
+                                              ((Get-SessionBadge $Session) + $Session.Cwd)
     if ($Session.Title) { $line += '  — ' + $Session.Title }
     return $line
 }
@@ -585,7 +693,7 @@ function Get-SessionLayout($Session, [int]$Width) {
     $meta = '{0}  {1}  {2,3} prompts  ' -f $Session.Id.Substring(0, 8),
                                             $Session.LastSeen.ToString('MM-dd HH:mm'),
                                             $Session.Prompts
-    $badge = Get-ClosedBadge $Session
+    $badge = Get-SessionBadge $Session
     $oneLineWidth = $Width - $prefixWidth
     $combined = if ($Session.Title) { '{0}{1}{2}  — {3}' -f $meta, $badge, $Session.Cwd, $Session.Title } else { $meta + $badge + $Session.Cwd }
     $twoRow = [bool]$Session.Title -and $combined.Length -gt $oneLineWidth
@@ -1075,9 +1183,16 @@ function Format-ShellArgument([string]$Value) {
 }
 
 function Open-Session($Session, [string]$Shell, [bool]$UseWindowsTerminal, [string]$Window) {
-    $resume = "claude --resume $($Session.Id)"
-    foreach ($arg in $ClaudeArgs) {
-        $resume += ' ' + (Format-ShellArgument $arg)
+    # A session still running in the background is reattached, not resumed: `claude --resume`
+    # would not reach it. The forwarded flags stay out: they configure a session being started,
+    # and that one is already running with its own.
+    if ($Session.InBackground) {
+        $resume = "claude attach $($Session.Id)"
+    } else {
+        $resume = "claude --resume $($Session.Id)"
+        foreach ($arg in $ClaudeArgs) {
+            $resume += ' ' + (Format-ShellArgument $arg)
+        }
     }
     $title = '{0} {1}' -f (Split-Path $Session.Cwd -Leaf), $Session.Id.Substring(0, 8)
 
@@ -1099,6 +1214,9 @@ if (-not (Test-Path -LiteralPath $projectRoot)) {
 # session recognises, and skips, itself.
 $excluded = @($Exclude) + @($env:CLAUDE_CODE_SESSION_ID) | Where-Object { $_ }
 $alreadyOpen = Get-AlreadyOpenSessionId
+$live = Get-LiveSession
+$runningIds = [System.Collections.Generic.HashSet[string]]::new($live.Interactive)
+$runningIds.UnionWith($live.Background)
 
 # A subagent's own transcript sits under a 'subagents' folder, sometimes several levels deep
 # (spawned from a workflow, it lands under subagents/workflows/<wf-id>/) — so the immediate
@@ -1123,12 +1241,24 @@ $rememberedOptions = Get-RememberedOptions $optionsPath
 if (-not $PSBoundParameters.ContainsKey('Grouping') -and $rememberedOptions.Grouping) { $Grouping = $rememberedOptions.Grouping }
 if (-not $PSBoundParameters.ContainsKey('Order') -and $rememberedOptions.Order) { $Order = $rememberedOptions.Order }
 
-$skipped = [System.Collections.Generic.List[string]]::new()
-$worked = foreach ($f in $candidates) {
+$found = @(foreach ($f in $candidates) {
     $s = Get-WorkedSession $f
-    if (-not $s) { continue }
+    if ($s) { $s }
+})
+
+# Over every session found, open ones included: a fork already open in a tab still means the
+# transcript it left behind is not worth reopening.
+$successors = Get-ForkSuccessor $found $runningIds
+
+$skipped = [System.Collections.Generic.List[string]]::new()
+$superseded = [System.Collections.Generic.List[string]]::new()
+$worked = foreach ($s in $found) {
     if ($excluded | Where-Object { $s.Id.StartsWith($_) }) { continue }
-    if ($alreadyOpen -contains $s.Id) {
+    if ($successors.ContainsKey($s.Id)) {
+        $superseded.Add(('{0} -> {1}' -f $s.Id.Substring(0, 8), $successors[$s.Id].Substring(0, 8)))
+        continue
+    }
+    if ($alreadyOpen -contains $s.Id -or $live.Interactive.Contains($s.Id) -or $live.Attached.Contains($s.Id)) {
         $skipped.Add($s.Id.Substring(0, 8))
         continue
     }
@@ -1136,6 +1266,7 @@ $worked = foreach ($f in $candidates) {
         Write-Warning "Skipping $($s.Id.Substring(0,8)): working directory is gone ($($s.Cwd))"
         continue
     }
+    $s.InBackground = $live.Background.Contains($s.Id)
     $s
 }
 
@@ -1169,6 +1300,9 @@ if (-not $interactive -and $Include.Count -eq 0) {
 Write-Host ("Sessions worked on since {0}: {1}" -f $From.ToString('yyyy-MM-dd HH:mm'), $worked.Count) -ForegroundColor Cyan
 if ($skipped.Count -gt 0) {
     Write-Host ("Already open, left alone: {0}" -f (($skipped | Select-Object -Unique) -join ', ')) -ForegroundColor DarkYellow
+}
+if ($superseded.Count -gt 0) {
+    Write-Host ("Left behind by a fork, the conversation goes on in the second: {0}" -f (($superseded | Select-Object -Unique) -join ', ')) -ForegroundColor DarkYellow
 }
 if ($closedIds.Count -gt 0) {
     Write-Host ("Closed with /done, left alone: {0}" -f ($closedIds -join ', ')) -ForegroundColor DarkYellow
